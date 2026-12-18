@@ -1,6 +1,14 @@
 name: snowcast
 
 on:
+  push:                       # mainにファイルを更新（コミット）したら自動で再デプロイ
+    branches: [main]
+    paths:
+      - "app.py"
+      - "build_static.py"
+      - "viewer.py"
+      - "requirements.txt"
+      - ".github/workflows/snowcast.yml"
   workflow_dispatch:
   schedule:
     - cron: "17 */3 * * *"   # 予備（今の設定があるなら、そのまま残してOK）
