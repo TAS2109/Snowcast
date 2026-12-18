@@ -66,7 +66,7 @@ from flask import Flask, Response, jsonify, request
 # ----------------------------------------------------------------------------
 JST = timezone(timedelta(hours=9))
 LOCATION = {
-    "name": "甲府市",
+    "name": "甲府",
     "lat": 35.6642,
     "lon": 138.5683,
     "elev": 272,
