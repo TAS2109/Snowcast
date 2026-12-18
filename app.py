@@ -106,12 +106,16 @@ ENS_MODELS = [
     ("ukmo_global_ensemble_20km", "MOGREPS-G (UKMO)"),
     ("bom_access_global_ensemble", "ACCESS-GE (豪州BoM)"),
 ]
-# 実績がまだ無い新モデルの初期重み（検証データが溜まると再学習で置き換わる）
-DEFAULT_W = {"cma_grapes_global": 0.6, "gem_seamless": 0.8, "metno": 0.8,
-             "meteofrance_seamless": 0.8, "ukmo_seamless": 0.9, "ens_icon_seamless": 0.9,
-             "ens_ecmwf_aifs025": 0.8, "ens_ukmo_global_ensemble_20km": 0.8,
-             "ecmwf_aifs025_single": 0.8, "gfs_graphcast025": 0.6, "ncep_aigfs025": 0.6,
-             "bom_access_global": 0.6, "ens_bom_access_global_ensemble": 0.7}
+# 予報元の事前の信頼度（重み）。実績が溜まって再学習されると、学習で求めた重み（0.3〜2.0）をこの値に掛けて使う
+#   主要機関（気象庁MSM/GSM・ECMWF・GFS・ICON）: 大きく / 中国・豪州系（解像度が粗い）: 小さく / その他: 中間
+DEFAULT_W = {
+    "jma_msm": 2.0, "jma_gsm": 2.0, "ecmwf_ifs025": 2.0, "gfs_seamless": 2.0, "icon_seamless": 2.0,
+    "ens_ecmwf_ifs025": 2.0, "ens_gfs025": 2.0, "ens_icon_seamless": 2.0,
+    "ukmo_seamless": 0.9, "meteofrance_seamless": 0.8, "gem_seamless": 0.8, "metno": 0.8,
+    "ecmwf_aifs025_single": 0.8, "ens_ecmwf_aifs025": 0.8, "ens_gem_global": 0.8, "ens_ukmo_global_ensemble_20km": 0.8,
+    "gfs_graphcast025": 0.6, "ncep_aigfs025": 0.6,
+    "cma_grapes_global": 0.4, "bom_access_global": 0.4, "ens_bom_access_global_ensemble": 0.4,
+}
 VARIANTS_ON = os.environ.get("SNOWCAST_VARIANTS", "1") != "0"   # 0 で計算パターンの生成を止める（軽くしたいとき）
 DET_VARS_EXTRA = ["wind_speed_10m", "cloud_cover", "snowfall", "freezing_level_height"]   # 表示用
 DET_VARS_FULL = ["temperature_2m", "relative_humidity_2m", "precipitation",
@@ -371,6 +375,7 @@ def run_member(n, mem, params, hard, depth0=0.0):
     cm = [None] * n
     depth = [None] * n
     tw = [None] * n
+    pp_ = [None] * n
     d = depth0
     for i in range(n):
         t, h, p = t_arr[i], h_arr[i], p_arr[i]
@@ -381,12 +386,13 @@ def run_member(n, mem, params, hard, depth0=0.0):
         pc = p_snow_given_precip(w, t, a850[i] if a850 else None, thr, scale)
         pp = (1.0 if p >= 0.1 else 0.0) if hard else p_precip_soft(p)
         ps[i] = pp * pc
+        pp_[i] = pp
         snow_cm = p * pc * snow_ratio(t) / 10.0
         melt = max(0.0, t) * 0.017 + p * (1.0 - pc) * 0.3
         d = max(0.0, d + snow_cm - melt)
         cm[i] = snow_cm
         depth[i] = d
-    return {"ps": ps, "cm": cm, "depth": depth, "tw": tw}
+    return {"ps": ps, "cm": cm, "depth": depth, "tw": tw, "pp": pp_}
 
 
 def lead_factor(kind, lead):
@@ -1222,7 +1228,7 @@ def build_forecast(det=None, ens=None, errors=None, start=None, fresh=False):
         hard = s["kind"] == "ens"
         runs = [run_member(n, m, params, hard, depth0) for m in s["members"]]
         s["runs"] = runs
-        s["w"] = wts.get(s["key"], DEFAULT_W.get(s["key"], 1.0))
+        s["w"] = DEFAULT_W.get(s["key"], 1.0) * wts.get(s["key"], 1.0)
 
         def avg(field, runs=runs):
             return [mean([rn[field][i] for rn in runs]) for i in range(n)]
@@ -1230,7 +1236,7 @@ def build_forecast(det=None, ens=None, errors=None, start=None, fresh=False):
         def pdep(th, runs=runs):
             return [mean([1.0 if (rn["depth"][i] or 0.0) >= th else 0.0 for rn in runs]) for i in range(n)]
 
-        s["m"] = {"ps": avg("ps"), "cm": avg("cm"), "depth": avg("depth"), "tw": avg("tw"),
+        s["m"] = {"ps": avg("ps"), "pp": avg("pp"), "cm": avg("cm"), "depth": avg("depth"), "tw": avg("tw"),
                   "pd1": pdep(1.0), "pd5": pdep(5.0),
                   "temp": [mean([m["temp"][i] for m in s["members"]]) for i in range(n)],
                   "rh": [mean([m["rh"][i] for m in s["members"]]) for i in range(n)],
@@ -1369,13 +1375,23 @@ def build_forecast(det=None, ens=None, errors=None, start=None, fresh=False):
         })
     for k, msg in errors.items():
         models.append({"key": k, "label": k, "kind": "error", "error": msg})
+    # 予報ソース別の時系列（画面の「予報ソース別」用。補正前の各ソース単体の予想）
+    sources = []
+    for s in srcs:
+        m = s["m"]
+        sources.append({
+            "key": s["key"], "label": s["label"], "kind": s["kind"], "n": len(s["members"]),
+            "ps": [r(x, 2) for x in m["ps"]], "pp": [r(x, 2) for x in m["pp"]],
+            "temp": [r(x, 1) for x in m["temp"]], "precip": [r(x, 2) for x in m["precip"]],
+            "cm": [r(x, 2) for x in m["cm"]], "depth": [r(x, 1) for x in m["depth"]],
+        })
 
     now_h = [h for h in hourly[:24] if h.get("p") is not None]
     out = {
         "location": LOCATION, "generated_at": now_jst().strftime("%Y-%m-%d %H:%M"),
         "start": T[0], "params": params, "models": models,
         "calib": {k: {"a": r(v["a"], 3), "b": r(v["b"], 3), "n": v["n"]} for k, v in calib.items()},
-        "hourly": hourly, "daily": daily,
+        "hourly": hourly, "daily": daily, "sources": sources,
         "summary": {
             "max_p_24h": max((h["p"] for h in now_h), default=None),
             "snow_days": [d["date"] for d in daily if d["p"] is not None and d["p"] >= 0.3],
@@ -2056,14 +2072,57 @@ th:first-child,td:first-child{text-align:left;position:sticky;left:0;background:
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .sortable{cursor:pointer;user-select:none}
 .foot{font-size:12px;color:var(--sub);padding:0 0 30px}
+.foot a{color:var(--ice)}
+.hero{position:relative;overflow:hidden;margin-top:10px;padding:18px 16px 14px;border-radius:18px;background:linear-gradient(160deg,#16305a,#0b1424 72%);border:1px solid var(--ln)}
+.hero>*:not(canvas){position:relative}
+#snowfx{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.big{font-size:36px;font-weight:800;color:var(--ice);margin-right:8px;vertical-align:-3px}
+.nowcard{background:linear-gradient(160deg,#16305a,#101d33);border:1px solid var(--ln);border-radius:18px;padding:18px}
+.nowmain{display:flex;align-items:center;gap:14px}
+.nowico{font-size:54px;line-height:1}
+.nowhead{font-size:24px;font-weight:800;line-height:1.25}
+.nowsub{color:var(--sub);font-size:13.5px;margin-top:3px}
+.kv{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-top:16px}
+.kv div{background:rgba(255,255,255,.06);border-radius:12px;padding:10px 12px}
+.kv small{display:block;color:var(--sub);font-size:12px}
+.kv b{font-size:22px}
+.wtag{display:inline-block;margin:0 6px 8px 0;padding:4px 12px;border-radius:999px;background:#ffc27a;color:#3a2200;font-weight:700;font-size:13px}
+.wtag.n{background:var(--bg2);color:var(--sub);font-weight:600}
+.days{display:block;margin:0;padding:0;overflow:visible}
+.drow{display:grid;grid-template-columns:64px 34px 1fr 58px;gap:10px;align-items:center;padding:12px 4px;border-bottom:1px solid var(--ln)}
+.drow.today{background:rgba(159,211,255,.07);border-radius:12px;border-bottom-color:transparent}
+.drow .dd{font-weight:700;font-size:15px}
+.drow .dd small{display:block;color:var(--sub);font-weight:400;font-size:12px}
+.drow .ic{font-size:24px;text-align:center}
+.drow .w{font-size:14px;font-weight:600}
+.drow .sub{color:var(--sub);font-size:12px;margin-top:2px}
+.drow .pp{font-size:22px;font-weight:800;text-align:right}
+.drow .bar{margin:5px 0 0}
+h3{font-size:14px;margin:20px 0 8px;color:var(--sub);font-weight:600}
+select.sel{background:#0b1424;color:#fff;border:1px solid var(--ln);border-radius:10px;padding:10px 12px;font-size:15px;width:100%}
+td small{display:block;font-size:11px;color:var(--tx);opacity:.8}
+tr.srow{cursor:pointer}
+.ph{display:inline-block;min-width:3.2em;text-align:center;padding:2px 10px;border-radius:999px;font-weight:700;font-size:13px;color:#06223a;margin-right:8px}
+.sg{padding:9px 0;border-bottom:1px solid var(--ln);font-size:14px}
+.sg small{display:block;color:var(--sub);font-size:12px;margin:3px 0 0 0}
+.cal{display:grid;grid-template-columns:62px repeat(24,1fr);gap:2px;align-items:center}
+.cal .lb{font-size:11.5px;color:var(--sub);white-space:nowrap}
+.cal .hd{font-size:10px;color:var(--sub);text-align:left;white-space:nowrap}
+.cal button{height:18px;border:0;border-radius:3px;padding:0;cursor:pointer}
+.cal button.sel{outline:2px solid #fff;outline-offset:1px}
+.cal .em{height:18px}
+.leg{display:flex;gap:12px;flex-wrap:wrap;margin:10px 0;font-size:12.5px;color:var(--sub)}
+.leg i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+.fmf{width:100%;height:520px;border:0;border-radius:12px;background:var(--bg2)}
 </style>
 </head>
 <body>
 <div class="wrap">
 <div class="top"><div class="brand">SNOW CAST<small>甲府市の降雪確率</small></div>
-<div style="display:flex;gap:8px"><a class="iconbtn" href="/inspect" style="text-decoration:none">データ確認</a><button class="iconbtn" id="btnRefresh">更新</button></div></div>
+<div style="display:flex;gap:8px"><button class="iconbtn" id="btnRefresh">更新</button></div></div>
 
 <div class="hero">
+<canvas id="snowfx"></canvas>
 <h1 id="headline"><span class="skel" style="display:block;width:70%">&nbsp;</span></h1>
 <p id="subline"></p>
 <div class="strip" id="strip" role="list" aria-label="今後24時間の降雪確率"></div>
@@ -2074,14 +2133,14 @@ th:first-child,td:first-child{text-align:left;position:sticky;left:0;background:
 </div>
 
 <nav class="tabs" role="tablist">
-<button class="tab" role="tab" data-tab="long" aria-selected="true">長期予測</button>
-<button class="tab" role="tab" data-tab="near" aria-selected="false">直前予測</button>
-<button class="tab" role="tab" data-tab="now" aria-selected="false">実況</button>
+<button class="tab" role="tab" data-tab="now" aria-selected="true">いま</button>
+<button class="tab" role="tab" data-tab="fcast" aria-selected="false">予報</button>
+<button class="tab" role="tab" data-tab="more" aria-selected="false">詳細</button>
 </nav>
 <div class="subtabs" id="subtabs" role="tablist" hidden></div>
 
 <section id="s-fc" class="on">
-<h2>11日間の雪予報</h2><div class="days" id="days"></div>
+<h2>これから11日間の雪予報</h2><div class="days" id="days"></div>
 </section>
 
 <section id="s-hour">
@@ -2092,6 +2151,35 @@ th:first-child,td:first-child{text-align:left;position:sticky;left:0;background:
 <h2>積雪（時間別）</h2>
 <div class="canvas"><canvas id="cHourSnow"></canvas></div>
 <div class="note">面: 積雪1cm以上の確率 / 点線: 5cm以上の確率 / 緑線: 予想積雪深 / 棒: 時間降雪量 / 白線: 過去の実況の積雪深。確率は各モデル・メンバーの積雪深がしきい値を超える割合を重み付けして統合した値です。</div>
+</section>
+
+<section id="s-src">
+<h2>予報ソース別の予想</h2>
+<div class="note">気象庁・ECMWF・NOAAなど、予報モデルごとの「単体の予想」です。行をタップすると、その予報元の詳細が下に出ます。</div>
+<div class="scroll"><table id="tSrc"></table></div>
+<h2 id="srcDetail">くわしく見る</h2>
+<select id="srcSel" class="sel"></select>
+<div id="srcSum" class="kv"></div>
+<h3>雪・雨の時間帯</h3>
+<div id="srcSeg"></div>
+<h3>日×時間の色分け（タップで詳細）</h3>
+<div id="srcCal" class="cal"></div>
+<div class="leg"><span><i style="background:#eaf6ff"></i>雪</span><span><i style="background:#c9a6ff"></i>みぞれ</span><span><i style="background:#4f8cff"></i>雨</span><span><i style="background:#1b2c47"></i>降水なし</span></div>
+<div id="srcPick" class="note" style="min-height:22px"></div>
+<h3>グラフ</h3>
+<div class="seg" role="group"><button class="chip on" data-sr="48">48時間</button><button class="chip" data-sr="120">5日</button><button class="chip" data-sr="264">11日</button></div>
+<div class="canvas" style="height:230px"><canvas id="cSrcA"></canvas></div>
+<div class="note">棒: 降雪確率（色は雪／みぞれ／雨） ／ 線: 気温（右軸）</div>
+<div class="canvas" style="height:230px"><canvas id="cSrcB"></canvas></div>
+<div class="note">棒: 降水量（mm） ／ 線: 予想積雪深（cm・右軸）。各ソース単体の値で、統合結果とは補正の分だけ異なります。</div>
+</section>
+
+<section id="s-fmap">
+<h2>予報マップ（気温・降水域など）</h2>
+<div class="seg" role="group" id="fmOv"><button class="chip on" data-fo="temp">気温</button><button class="chip" data-fo="rain">雨・雪</button><button class="chip" data-fo="snowAccu">積雪の予想</button><button class="chip" data-fo="clouds">雲</button><button class="chip" data-fo="wind">風</button></div><br>
+<div class="seg" role="group" id="fmPr"><button class="chip on" data-fp="ecmwf">ECMWF</button><button class="chip" data-fp="gfs">GFS</button><button class="chip" data-fp="icon">ICON</button></div>
+<iframe id="fmFrame" class="fmf" title="予報マップ" loading="lazy"></iframe>
+<div class="note">Windy.com の地図を埋め込んでいます（予報モデルを切り替えて比べられます）。時刻は地図下の再生バーで動かせます。<a href="https://www.windy.com/35.664/138.568?35.664,138.568,8" target="_blank" rel="noopener" style="color:var(--ice)">Windyで大きく開く</a></div>
 </section>
 
 <section id="s-snow">
@@ -2158,8 +2246,7 @@ th:first-child,td:first-child{text-align:left;position:sticky;left:0;background:
 </section>
 
 <section id="s-kofu">
-<h2>甲府の現況（アメダス）</h2>
-<div id="kofuBox" class="note">読み込み中…</div>
+<div id="kofuBox">読み込み中…</div>
 </section>
 
 <section id="s-phase">
@@ -2217,7 +2304,7 @@ th:first-child,td:first-child{text-align:left;position:sticky;left:0;background:
 <div class="note">見出しをタップすると並べ替えできます。CSVにはモデル別の確率も入っています。</div>
 </section>
 
-<div class="foot">予報データ: Open-Meteo（気象庁MSM/GSM・ECMWF・NOAA・DWD・GEPS等）、実測: 気象庁アメダス。実験的な独自モデルです。防災判断は気象庁の情報を優先してください。</div>
+<div class="foot">予報データ: Open-Meteo（気象庁MSM/GSM・ECMWF・NOAA・DWD・GEPS等）、実測: 気象庁アメダス。実験的な独自モデルです。防災判断は気象庁の情報を優先してください。<br><a href="/inspect">データ確認ページ</a></div>
 </div>
 
 <script>
@@ -2231,12 +2318,32 @@ const dl=d=>{const x=new Date(d+'T00:00:00');return (x.getMonth()+1)+'/'+x.getDa
 const heat=p=>`rgba(159,211,255,${(0.10+0.85*p).toFixed(2)})`;
 const ico=p=>p>=.6?'❄️':p>=.3?'🌨️':p>=.1?'🌥️':'';
 const word=p=>p>=.6?'雪の可能性が高い':p>=.3?'雪になりそう':p>=.1?'わずかに可能性':'雪なし';
-let FC=null, OBS=[], TREND=null, RANGE=48, TAB='fc', VERLOADED=false, TM='p', DR=48, SORT={k:'time',d:1};
+let FC=null, OBS=[], TREND=null, RANGE=48, TAB='kofu', VERLOADED=false, TM='p', DR=48, SORT={k:'time',d:1};
 (()=>{const s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js';
   s.onload=()=>{Chart.defaults.color=TICK;Chart.defaults.font.family='inherit';draw();};document.head.appendChild(s);})();
 
 function mk(id,cfg){ if(!window.Chart) return; if(charts[id]) charts[id].destroy(); charts[id]=new Chart($(id),cfg); }
 function showErr(m){const g=$('#gen');g.textContent='';const e=document.createElement('span');e.className='err';e.textContent=m;g.appendChild(e);$('#headline').textContent='予報を読み込み中です…';}
+
+/* ---------- 降雪エフェクト（確率が高いほど雪が多い） ---------- */
+const FX={on:false,p:0,fl:[]};
+function snowFx(p){
+  FX.p=p; const cv=$('#snowfx'); if(!cv||matchMedia('(prefers-reduced-motion:reduce)').matches) return;
+  const n=p<.1?0:Math.round(14+p*70), w=cv.width=cv.clientWidth, h=cv.height=cv.clientHeight;
+  FX.fl=Array.from({length:n},()=>({x:Math.random()*w,y:Math.random()*h,r:1+Math.random()*2.2,v:.4+Math.random()*1.1,d:Math.random()*6}));
+  if(!FX.on&&n){FX.on=true;requestAnimationFrame(fxLoop);}
+}
+function fxLoop(){
+  const cv=$('#snowfx'),c=cv.getContext('2d');
+  if(!FX.fl.length){FX.on=false;c.clearRect(0,0,cv.width,cv.height);return;}
+  if(!document.hidden){
+    c.clearRect(0,0,cv.width,cv.height);c.fillStyle='rgba(255,255,255,.75)';
+    for(const f of FX.fl){f.y+=f.v;f.d+=.02;f.x+=Math.sin(f.d)*.4;if(f.y>cv.height){f.y=-4;f.x=Math.random()*cv.width;}
+      c.beginPath();c.arc(f.x,f.y,f.r,0,6.283);c.fill();}
+  }
+  requestAnimationFrame(fxLoop);
+}
+window.addEventListener('resize',()=>{if(FC)snowFx(FX.p);});
 
 /* ---------- ヒーロー ---------- */
 function drawHero(){
@@ -2244,8 +2351,8 @@ function drawHero(){
   const next=H.find(h=>h.p>=0.3), m24=Math.max(...H.slice(0,24).map(h=>h.p));
   const dayLabel=t=>{const d=new Date(t.slice(0,10)+'T00:00:00'),n=new Date(H[0].time.slice(0,10)+'T00:00:00');
     const k=Math.round((d-n)/864e5);return (k==0?'今日':k==1?'明日':k==2?'明後日':dl(t.slice(0,10)))+' '+(+t.slice(11,13))+'時ごろ'};
-  $('#headline').textContent = next ? (dayLabel(next.time)+'から雪の可能性（'+pct(next.p)+'）') : '11日以内に雪の予報はありません';
-  $('#subline').textContent = '今後24時間の最大降雪確率は '+pct(m24)+'。'+(next&&next.time!==H[0].time?'':'');
+  $('#headline').textContent = next ? (dayLabel(next.time)+'から雪の可能性') : '当面、雪の心配はなさそうです';
+  $('#subline').innerHTML = '<span class="big">'+pct(m24)+'</span>今後24時間の最大降雪確率';
   const S=H.slice(0,24);
   $('#strip').innerHTML=S.map((h,i)=>`<button class="cell" role="listitem" data-i="${i}" aria-label="${hh(h.time)} ${pct(h.p)}" style="height:${Math.max(10,h.p*100)}%;background:${heat(h.p)}"></button>`).join('');
   $('#ticks').innerHTML=S.map((h,i)=>`<span>${i%6==0?(+h.time.slice(11,13))+'時':''}</span>`).join('');
@@ -2253,10 +2360,11 @@ function drawHero(){
     $('#pick').innerHTML=`<b>${hh(h.time)}</b>　降雪確率 <b>${pct(h.p)}</b>　気温 ${h.temp??'-'}℃　降水 ${h.precip??'-'}mm`;};
   document.querySelectorAll('.cell').forEach(c=>c.onclick=()=>pick(+c.dataset.i));
   const k=S.findIndex(h=>h.p>=0.3); pick(k>=0?k:0);
-  $('#gen').textContent='更新 '+f.generated_at+'（JST） / 湿球しきい値 '+f.params.thr+'℃ / 確率補正: '+(Object.keys(f.calib||{}).length?'実測で学習済み':'未学習');
+  $('#gen').textContent='更新 '+f.generated_at+'（JST）';
   const bad=f.models.filter(m=>m.kind=='error').length;
   $('#notice').textContent=(f.stale?'最新の取得に失敗、または更新中のため、約'+f.age_min+'分前のデータを表示しています。':'')+
-    (bad?(f.stale?' ':'')+(f.models.some(m=>m.kind=='error'&&/429|上限/.test(m.error||''))?'予報元（Open-Meteo）の1日の取得上限に達しています。日本時間9時ごろに回復します。':'取得できなかった予報モデルが'+bad+'件あります（「モデル比較」タブで理由を確認できます）。'):'');
+    (bad&&f.models.some(m=>m.kind=='error'&&/429|上限/.test(m.error||''))?' 予報元（Open-Meteo）の1日の取得上限に達しています。日本時間9時ごろに回復します。':'');
+  snowFx(m24);
 }
 
 /* ---------- 各タブ ---------- */
@@ -2296,13 +2404,11 @@ function drawHourSnow(H,past,np,pad,tail){
       plugins:{legend:{labels:{boxWidth:10,usePointStyle:true}},nowLine:{i:np?np:null}}}});
 }
 function drawFc(){
-  const D=FC.daily;
-  $('#days').innerHTML=D.map((d,i)=>`<div class="day${i==0?' today':''}"><div class="d">${i==0?'今日':dl(d.date)}</div><div class="i">${ico(d.p||0)}</div>
-    <div class="p">${pct(d.p)}</div><div class="bar"><i style="width:${(d.p||0)*100}%"></i></div>
-    <div class="z">${word(d.p||0)}</div>
-    <div class="s">${d.tmin!=null?Math.round(d.tmin)+'〜'+Math.round(d.tmax)+'℃':''}</div>
-    <div class="s">降雪 ${d.cm??'-'}cm</div>
-    <div class="s">積雪1cm↑ ${pct(d.d1)}</div></div>`).join('');
+  $('#days').innerHTML=FC.daily.map((d,i)=>{const p=d.p||0;
+    return `<div class="drow${i==0?' today':''}"><div class="dd">${i==0?'今日':i==1?'明日':dl(d.date)}${i<2?'<small>'+dl(d.date)+'</small>':''}</div><div class="ic">${ico(p)||'☁️'}</div>
+    <div><div class="w">${word(p)}</div><div class="bar"><i style="width:${p*100}%"></i></div>
+    <div class="sub">${d.tmin!=null?Math.round(d.tmin)+'〜'+Math.round(d.tmax)+'℃':''}${d.cm>0?'　降雪 '+d.cm+'cm':''}${(d.d1||0)>=0.1?'　積雪の可能性 '+pct(d.d1):''}</div></div>
+    <div class="pp">${pct(d.p)}</div></div>`;}).join('');
 }
 function drawSnow(){
   const D=FC.daily;
@@ -2634,24 +2740,104 @@ async function drawLive(){
   $('#upBox').innerHTML = N.t850==null ? '<span class="err">取得できませんでした（予報モデルの値がまだありません）</span>'
     : `<div style="font-size:30px;font-weight:700">${N.t850}℃</div><div class="note">予報${N.t850_n}モデルの現在時刻の中央値。アメダスに上空の観測はないため、モデルの値で代用した目安です。</div>`;
   $('#kofuBox').innerHTML = !me ? (N.error?'<span class="err">'+esc(N.error)+'</span>':'甲府のデータを取得できませんでした。')
-    : (()=>{ const head = me.snow==1 ? '雪が降っています' : (me.raining ? esc(me.phase||'降水')+'が降っています' : '降水はありません'),
-        dep = me.snow_depth==null ? '-' : (me.snow_depth>0 ? me.snow_depth+'cm' : '積雪なし');
-      return `<div class="note" style="margin:0 0 8px">${esc(me.name||'甲府')}　${esc((N.time||'').replace('T',' '))} 観測${N.stale?' <span class="err">（古いデータ）</span>':''}</div>`
-      +`<div class="row" style="gap:22px;flex-wrap:wrap;align-items:flex-end"><div><div class="note" style="margin:0">いまの降り方</div><div style="font-size:26px;font-weight:700">${head}</div></div>`
-      +`<div><div class="note" style="margin:0">積雪深</div><div style="font-size:26px;font-weight:700">${dep}</div></div></div>`
-      +'<div class="row" style="gap:18px;flex-wrap:wrap;margin-top:12px">'+[['降水1h',v(me.precip1h)+'mm'],['降雪1h',v(me.snow1h)+'cm'],['気温',v(me.temp)+'℃'],['湿度',v(me.rh)+'%'],['湿球温度',v(me.tw)+'℃'],['風',v(me.wind)+'m/s']]
-        .map(([k,x])=>`<div><div class="note" style="margin:0">${k}</div><div style="font-size:18px;font-weight:700">${x}</div></div>`).join('')+'</div>'
-      +`<div class="note">雪の判定: ${me.snow==null?'-':(me.snow?'雪':'雪ではない')}${me.basis?'（'+esc(me.basis)+'）':''}。降雪1hは観測がない場合「-」になります。</div>`; })();
+    : (()=>{ const snowing=me.snow==1, rain=!snowing&&me.raining,
+        head = snowing ? '雪が降っています' : (rain ? esc(me.phase||'雨')+'が降っています' : '降水はありません'),
+        ic = snowing ? '❄️' : (rain ? (/雪/.test(me.phase||'')?'🌨️':'🌧️') : '☁️'),
+        sub = (snowing||rain) ? '' : (me.phase ? '降るとしたら「'+esc(me.phase)+'」になりそう' : ''),
+        dep = me.snow_depth==null ? '-' : (me.snow_depth>0 ? me.snow_depth+'cm' : 'なし'),
+        wt = W&&W.items&&W.items.length ? '<div style="margin-bottom:10px">'+W.items.map(w=>`<span class="wtag${w.snow?'':' n'}">${esc(w.name)}</span>`).join('')+'</div>' : '',
+        sm = N.summary ? `<div class="note" style="margin-top:12px">周辺${N.summary.stations}地点のうち 雪を観測 ${N.summary.snowing} ／ 積雪あり ${N.summary.with_depth}（最大${N.summary.max_depth}cm）</div>` : '';
+      return wt+`<div class="nowcard"><div class="nowmain"><div class="nowico">${ic}</div><div><div class="nowhead">${head}</div><div class="nowsub">${sub}</div></div></div>`
+      +`<div class="kv"><div><small>積雪深</small><b>${dep}</b></div><div><small>気温</small><b>${v(me.temp)}℃</b></div><div><small>降水（1時間）</small><b>${v(me.precip1h)}mm</b></div><div><small>風</small><b>${v(me.wind)}m/s</b></div></div></div>`
+      +sm+`<div class="note">甲府アメダス ${esc((N.time||'').replace('T',' ').slice(5,16))} 観測${N.stale?' <span class="err">（古いデータ）</span>':''}</div>`; })();
   $('#liveNote').innerHTML = N.error ? '<span class="err">'+esc(N.error)+'</span>'
     : `${esc((N.time||'').replace('T',' '))} 観測　周辺${N.summary.stations}地点のうち、雪を観測: <b>${N.summary.snowing}</b>　積雪あり: <b>${N.summary.with_depth}</b>（最大${N.summary.max_depth}cm）`+(N.stale?' <span class="err">（古いデータ）</span>':'');
   $('#tNear').innerHTML = R.length ? '<tr><th>地点</th><th>距離km</th><th>標高m</th><th>気温</th><th>湿度</th><th>降水1h</th><th>積雪深</th><th>風m/s</th><th>雪判定</th><th>降るなら</th></tr>'
     +R.map(x=>`<tr><td>${esc(x.name)}</td><td>${x.dist}</td><td>${v(x.alt)}</td><td>${v(x.temp)}</td><td>${v(x.rh)}</td><td>${v(x.precip1h)}</td><td>${v(x.snow_depth)}</td><td>${v(x.wind)}</td><td>${x.snow==null?'-':(x.snow?'雪':'なし')}<span class="tag">${esc(x.basis||'')}</span></td><td>${x.phase?esc(x.phase)+' <span class="tag">'+x.p_snow+'%</span>':'-'}</td></tr>`).join('') : '';
 }
 
+/* ---------- 予報ソース別 ---------- */
+let SRCSEL='_all', SRNG=48, SRCPICK=-1;
+const SPN=['降水なし','雪','みぞれ','雨'], SPC=['#1b2c47','#eaf6ff','#c9a6ff','#4f8cff'];
+function srcList(){
+  const H=FC.hourly, all={key:'_all',label:'統合（SNOW CAST）',kind:'all',n:0,ps:H.map(h=>h.p),
+    pp:H.map(h=>h.precip==null?null:1-Math.exp(-h.precip/.3)),temp:H.map(h=>h.temp),precip:H.map(h=>h.precip),cm:H.map(h=>h.cm),depth:H.map(h=>h.depth)};
+  return [all].concat(FC.sources||[]);
+}
+function sph(S,i){
+  const ps=S.ps[i], pp=S.pp[i]; if(ps==null||pp==null) return -1;
+  if(pp<.5) return 0;
+  const c=Math.min(1,ps/pp); return c>=.65?1:c>=.35?2:3;
+}
+const tm5=t=>dl(t.slice(0,10))+' '+(+t.slice(11,13))+'時';
+function drawSrc(){
+  const L=srcList(), H=FC.hourly;
+  if(L.length<2){ $('#tSrc').innerHTML=''; $('#srcSum').innerHTML='<div class="note" style="grid-column:1/3">予報ソース別のデータは、次回の更新（「更新」ボタン）以降に表示されます。</div>'; return; }
+  const sel=$('#srcSel');
+  if(sel.options.length!=L.length){ sel.innerHTML=L.map(x=>`<option value="${x.key}">${esc(x.label)}${x.kind=='ens'?'（アンサンブル'+x.n+'）':''}</option>`).join(''); }
+  if(!L.some(x=>x.key==SRCSEL)) SRCSEL='_all'; sel.value=SRCSEL;
+  const DI={}; H.forEach((h,i)=>{(DI[h.time.slice(0,10)]=DI[h.time.slice(0,10)]||[]).push(i);});
+  const D=FC.daily.slice(0,7);
+  $('#tSrc').innerHTML='<tr><th>予報元</th>'+D.map(d=>`<th>${dl(d.date)}</th>`).join('')+'</tr>'
+    +L.map(S=>'<tr class="srow" data-k="'+S.key+'"><td'+(S.key==SRCSEL?' style="color:var(--ice);font-weight:700"':'')+'>'+esc(S.label)+'</td>'+D.map(d=>{
+      const p=S.key=='_all'?d.p:(d.by||{})[S.key], ix=DI[d.date]||[], dep=Math.max(0,...ix.map(i=>S.depth[i]||0));
+      return `<td style="background:${p==null?'transparent':heat(p)}">${pct(p)}${dep>=1?'<small>積雪'+Math.round(dep)+'cm</small>':''}</td>`;}).join('')+'</tr>').join('');
+  const S=L.find(x=>x.key==SRCSEL), N=H.length;
+  // まとめカード
+  let mp=-1,mpi=0,tot=0,md=0,mdi=0,first=-1;
+  for(let i=0;i<N;i++){ const p=S.ps[i]; if(p==null) continue;
+    if(p>mp){mp=p;mpi=i;} if(first<0&&p>=.3) first=i; tot+=S.cm[i]||0; const d=S.depth[i]||0; if(d>md){md=d;mdi=i;} }
+  $('#srcSum').innerHTML=[['雪の開始（確率30%以上）',first>=0?tm5(H[first].time)+'ごろ':'予想なし'],['最大の降雪確率',mp<0?'-':pct(mp)+'<small>'+tm5(H[mpi].time)+'ごろ</small>'],
+    ['降雪量の合計',tot>=0.05?tot.toFixed(1)+'cm':'ほぼなし'],['最大の積雪深',md>=0.5?Math.round(md)+'cm<small>'+tm5(H[mdi].time)+'ごろ</small>':'なし']]
+    .map(([k,v])=>`<div><small>${k}</small><b style="font-size:${v.length>9&&!/small/.test(v)?'15px':'20px'}">${v}</b></div>`).join('');
+  // 雪・雨の時間帯
+  let seg=[], cur=null;
+  for(let i=0;i<N;i++){ const p=sph(S,i);
+    if(p>0){ if(cur&&cur.p==p&&i-cur.e<=2) cur.e=i; else { cur={p,s:i,e:i}; seg.push(cur); } } }
+  seg.forEach(g=>{ g.mm=0; g.cm=0; for(let i=g.s;i<=g.e;i++){ g.mm+=S.precip[i]||0; g.cm+=S.cm[i]||0; } });
+  const lbl=g=>{ const a=H[g.s].time, bi=g.e+1<N?g.e+1:g.e, b=H[bi].time;
+    return tm5(a)+'〜'+(a.slice(0,10)==b.slice(0,10)?(+b.slice(11,13))+'時':tm5(b)); };
+  $('#srcSeg').innerHTML = seg.length ? seg.slice(0,12).map(g=>`<div class="sg"><span class="ph" style="background:${SPC[g.p]}">${SPN[g.p]}</span>${lbl(g)}<small>降水 ${g.mm.toFixed(1)}mm${g.p==1||g.cm>=0.1?'　降雪 '+g.cm.toFixed(1)+'cm':''}</small></div>`).join('')+(seg.length>12?`<div class="note">ほか${seg.length-12}件</div>`:'')
+    : '<div class="note">この予報元は、期間内に降水を予想していません。</div>';
+  // 日×時間カレンダー
+  const dates=Object.keys(DI); let ch='<div class="lb"></div>'+Array.from({length:24},(_,h)=>`<div class="hd">${h%6==0?h:''}</div>`).join('');
+  dates.forEach(d=>{ ch+=`<div class="lb">${dl(d)}</div>`; const row=Array(24).fill(-1); DI[d].forEach(i=>{row[+H[i].time.slice(11,13)]=i;});
+    ch+=row.map(i=>i<0?'<div class="em"></div>':`<button data-i="${i}" class="${i==SRCPICK?'sel':''}" style="background:${sph(S,i)<0?'transparent':SPC[sph(S,i)]}" aria-label="${hh(H[i].time)} ${SPN[Math.max(0,sph(S,i))]}"></button>`).join(''); });
+  $('#srcCal').innerHTML=ch;
+  const showPick=i=>{ SRCPICK=i; document.querySelectorAll('#srcCal button').forEach(b=>b.classList.toggle('sel',+b.dataset.i==i));
+    const p=sph(S,i); $('#srcPick').innerHTML=`<b>${hh(H[i].time)}</b>　${p<0?'-':SPN[p]}　降雪確率 ${pct(S.ps[i])}　気温 ${S.temp[i]??'-'}℃　降水 ${S.precip[i]??'-'}mm　積雪 ${S.depth[i]!=null?Math.round(S.depth[i]*10)/10:'-'}cm`; };
+  document.querySelectorAll('#srcCal button').forEach(b=>b.onclick=()=>showPick(+b.dataset.i));
+  showPick(SRCPICK>=0?SRCPICK:(first>=0?first:0));
+  // グラフ
+  const R=Math.min(SRNG,N), ix=Array.from({length:R},(_,i)=>i), lab=ix.map(i=>hh(H[i].time));
+  const xs={x:{grid:{display:false},ticks:{maxTicksLimit:7}}};
+  mk('#cSrcA',{data:{labels:lab,datasets:[
+    {type:'bar',label:'降雪確率',data:ix.map(i=>S.ps[i]==null?null:S.ps[i]*100),backgroundColor:ix.map(i=>sph(S,i)>0?SPC[sph(S,i)]:'#2a4066'),yAxisID:'y',order:2},
+    {type:'line',label:'気温',data:ix.map(i=>S.temp[i]),borderColor:'#ffc27a',backgroundColor:'#ffc27a',pointRadius:0,borderWidth:2,yAxisID:'y2',order:1}]},
+    options:{maintainAspectRatio:false,interaction:{mode:'index',intersect:false},scales:Object.assign({y:{min:0,max:100,grid:{color:GRID},ticks:{callback:v=>v+'%'}},y2:{position:'right',grid:{display:false},ticks:{callback:v=>v+'℃'}}},xs),plugins:{legend:{labels:{boxWidth:10}}}}});
+  mk('#cSrcB',{data:{labels:lab,datasets:[
+    {type:'bar',label:'降水量(mm)',data:ix.map(i=>S.precip[i]),backgroundColor:'#4f8cff',yAxisID:'y',order:2},
+    {type:'line',label:'積雪深(cm)',data:ix.map(i=>S.depth[i]),borderColor:'#7be0a1',backgroundColor:'rgba(123,224,161,.18)',fill:true,pointRadius:0,borderWidth:2,yAxisID:'y2',order:1}]},
+    options:{maintainAspectRatio:false,interaction:{mode:'index',intersect:false},scales:Object.assign({y:{beginAtZero:true,grid:{color:GRID},ticks:{callback:v=>v+'mm'}},y2:{position:'right',beginAtZero:true,grid:{display:false},ticks:{callback:v=>v+'cm'}}},xs),plugins:{legend:{labels:{boxWidth:10}}}}});
+}
+$('#srcSel').onchange=e=>{SRCSEL=e.target.value;SRCPICK=-1;if(FC)drawSrc();};
+$('#tSrc').addEventListener('click',e=>{const tr=e.target.closest('tr.srow'); if(!tr||!FC) return; SRCSEL=tr.dataset.k; SRCPICK=-1; drawSrc(); $('#srcDetail').scrollIntoView({behavior:'smooth',block:'start'});});
+document.querySelectorAll('[data-sr]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-sr]').forEach(x=>x.classList.remove('on'));b.classList.add('on');SRNG=+b.dataset.sr;if(FC)drawSrc();});
+
+/* ---------- 予報マップ（Windy埋め込み） ---------- */
+const FM={ov:'temp',pr:'ecmwf'};
+function drawFmap(){
+  const u='https://embed.windy.com/embed2.html?lat=35.66&lon=138.57&detailLat=35.66&detailLon=138.57&zoom=8&level=surface&overlay='+FM.ov+'&product='+FM.pr
+    +'&menu=&message=true&marker=true&calendar=now&type=map&location=coordinates&detail=&metricWind=m%2Fs&metricTemp=%C2%B0C&radarRange=-1';
+  const f=$('#fmFrame'); if(f.dataset.u!==u){ f.dataset.u=u; f.src=u; }
+}
+document.querySelectorAll('[data-fo]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-fo]').forEach(x=>x.classList.remove('on'));b.classList.add('on');FM.ov=b.dataset.fo;drawFmap();});
+document.querySelectorAll('[data-fp]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-fp]').forEach(x=>x.classList.remove('on'));b.classList.add('on');FM.pr=b.dataset.fp;drawFmap();});
+
 /* ---------- タブ・操作 ---------- */
 function draw(){
   if(!FC) return;
-  if(TAB=='fc') drawFc(); else if(TAB=='hour') drawHour(); else if(TAB=='snow') drawSnow(); else if(TAB=='model') drawModel(); else if(TAB=='data') drawData(); else if(TAB=='trend') drawTrendTab(); else if(TAB=='map') drawMap(); else if(['off','nbr','up','kofu','phase','warn'].includes(TAB)) drawLive(); else if(TAB=='rad') initRadar(); else if(TAB=='obs') loadObs().catch(()=>{}); else if(TAB=='mem') drawMem(); else if(TAB=='var') drawVar();
+  if(TAB=='fc') drawFc(); else if(TAB=='src') drawSrc(); else if(TAB=='fmap') drawFmap(); else if(TAB=='hour') drawHour(); else if(TAB=='snow') drawSnow(); else if(TAB=='model') drawModel(); else if(TAB=='data') drawData(); else if(TAB=='trend') drawTrendTab(); else if(TAB=='map') drawMap(); else if(['off','nbr','up','kofu','phase','warn'].includes(TAB)) drawLive(); else if(TAB=='rad') initRadar(); else if(TAB=='obs') loadObs().catch(()=>{}); else if(TAB=='mem') drawMem(); else if(TAB=='var') drawVar();
   else if(TAB=='ver' && !VERLOADED){VERLOADED=true; loadVer().catch(()=>{$('#ver').textContent='検証データを取得できませんでした。しばらくしてから再度開いてください。';VERLOADED=false;}); loadObs().catch(()=>{});}
 }
 const COLS=[['time','時刻',h=>hh(h.time)],['p','降雪確率',h=>pct(h.p)],['lo','最小',h=>pct(h.lo)],['hi','最大',h=>pct(h.hi)],
@@ -2699,14 +2885,14 @@ document.querySelectorAll('[data-tm]').forEach(b=>b.onclick=()=>{document.queryS
 $('#onlySnow').onchange=()=>{if(FC)drawData();};
 
 /* 画面（ページ）= TAB。上のタブは「グループ」、モデル／検証だけ下に小タブが出る */
-const GROUPS={long:['fc','snow','off','model','mem','var','trend'],near:['hour','nbr','rad','up','map','data'],now:['kofu','phase','obs','warn','ver']};
-const ALIAS={live:'kofu'};
-const SUBLABEL={fc:'日別予報',model:'モデル比較',mem:'メンバー別',var:'計算パターン',trend:'予報の推移',hour:'時間別予報',snow:'積雪（日別）',data:'時間別データ',off:'公式予報',nbr:'周辺アメダス',rad:'雨雲レーダー',up:'上空気温',map:'マップ',kofu:'甲府の現況',phase:'いま降るなら',obs:'直近の実測',warn:'警報・注意報',ver:'精度（検証）'};
+const GROUPS={now:['kofu','rad','nbr','warn'],fcast:['fc','hour','src','fmap','snow'],more:['off','up','map','obs','model','mem','var','trend','data','ver']};
+const ALIAS={live:'kofu',phase:'kofu'};
+const SUBLABEL={fc:'日別予報',model:'モデル比較',mem:'メンバー別',var:'計算パターン',trend:'予報の推移',hour:'時間別予報',src:'予報ソース別',fmap:'予報マップ',snow:'積雪（日別）',data:'時間別データ',off:'公式予報',nbr:'周辺の観測',rad:'雨雲レーダー',up:'上空気温',map:'マップ',kofu:'いまの状況',phase:'いま降るなら',obs:'直近の実測',warn:'警報・注意報',ver:'精度（検証）'};
 const GROUP_OF={}; Object.entries(GROUPS).forEach(([g,ps])=>ps.forEach(p=>GROUP_OF[p]=g));
 const LASTSUB={};
 function setTab(t){
   t=ALIAS[t]||t;
-  if(!GROUP_OF[t]) t='fc';
+  if(!GROUP_OF[t]) t='kofu';
   TAB=t; const g=GROUP_OF[t]; LASTSUB[g]=t;
   document.querySelectorAll('.tab').forEach(b=>b.setAttribute('aria-selected',b.dataset.tab==g));
   const sub=$('#subtabs'), ps=GROUPS[g];
